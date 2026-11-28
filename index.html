@@ -2,16 +2,16 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>デュエプレ クイズ</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=Zen+Kaku+Gothic+New:wght@400;700&display=swap" rel="stylesheet">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js" integrity="sha512-dfX5uYVXzyU8+KHqj8bjo7UkOdg18PaOtpa48djpNbZHwExddghZ+ZmzWT06R5v6NSk3ZUfsH6FNEDepLx9hPQ==" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha256-rV2IcNHjiZFPnLqNNb4xPEMnxp7goiHkgum/diETb+U=" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA==" crossorigin="anonymous"></script>
 <style>
 :root{
   --bg:#EEF1F7; --surface:#FFFFFF; --surface2:#E4E8F2; --ink:#151B33; --sub:#59627F; --line:#CDD3E2;
@@ -91,7 +91,7 @@ button{font:inherit}
 .seg button.on{background:var(--primary);color:var(--on-primary)}
 .note{font-size:13px;color:var(--sub);margin-top:8px}
 .banner{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-radius:10px;background:var(--primary-soft);font-size:14px;margin-bottom:12px}
-select,input[type=text],input[type=number],input[type=search]{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 12px;width:100%}
+select,input[type=text],input[type=number],input[type=search],input[type=password]{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:0 12px;width:100%}
 label.field{display:block;font-size:13px;color:var(--sub);font-weight:700}
 label.field > *{margin-top:4px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -537,14 +537,15 @@ function decode(buf){
   if(!u.includes('\uFFFD')) return u.replace(/^\uFEFF/, '');
   try{ return new TextDecoder('shift_jis').decode(buf); }catch(e){ return u; }
 }
-async function handleFile(file){
+async function handleFile(file){ await importCsvText(decode(await file.arrayBuffer()), file.name); }
+// CSV 文字列の取り込み（ファイル選択と、合言葉で受け取ったデータで共通）
+async function importCsvText(text, label){
   if(typeof Papa === 'undefined'){ importReport = {fatal:'CSVの読み込み部品を取得できませんでした。通信状況を確認して、ページを開き直してください。'}; render(); return; }
-  const text = decode(await file.arrayBuffer());
   const parsed = Papa.parse(text, {header:true, skipEmptyLines:'greedy'});
   const headers = (parsed.meta.fields || []).map(h => HEADER_MAP[h.trim()] || HEADER_MAP[h.trim().toLowerCase()]);
   if(!headers.includes('name')){ importReport = {fatal:'見出し行に「name」または「カード名」の列が見つかりません。1行目が見出し行になっているか確認してください。'}; render(); return; }
   const {out, errs} = importRows(parsed.data);
-  importReport = {file:file.name, ok:out.length, errs};
+  importReport = {file:label, ok:out.length, errs};
   if(out.length && host && host.phase !== 'lobby'){ importReport = {fatal:'大会の進行中はカードデータを入れ替えられません。大会が終わってから読み込んでください。'}; render(); return; }
   if(out.length){
     cards = out.map(prepCard); dataSource = 'csv'; searchRange = null; session = null; quizView = 'setup';
@@ -552,6 +553,137 @@ async function handleFile(file){
     if(host && host.share){ host.share = false; hostSync(); }  // 読み込み直したデータを渡すかは、もう一度明示的に許可してもらう
   }
   render();
+}
+
+/* ===== 合言葉で暗号化したカードデータ（cards.enc） =====
+   形式は JSON：{"v":1,"kdf":"PBKDF2-SHA256","iter":600000,"salt":base64(16B),"iv":base64(12B),"data":base64(AES-256-GCM 暗号文)}
+   平文は CSV 文字列を UTF-8 にして gzip 圧縮したもの。WebCrypto だけを使う */
+const ENC_FILE = 'cards.enc', ENC_KDF = 'PBKDF2-SHA256', ENC_ITER = 600000, ENC_ITER_MAX = 5000000, ENC_MIN_PASS = 20;
+const ENC_MAX_DL = 20 * 1024 * 1024, ENC_MAX_PLAIN = 50 * 1024 * 1024;  // ダウンロードと展開後のサイズ上限（MiB）
+const CSV_COLS = ['id','name','reading','type','civ','cost','power','text','rarity','set','flavor','twin_id','aliases','race'];
+let encOpen = false, encBusy = false, encMaking = false, encMakeOpen = false;
+const encErr = msg => Object.assign(new Error(msg), {user:true});  // 利用者に見せてよいメッセージだけ user を付ける
+const encCanReceive = () => !!(window.crypto && crypto.subtle && window.DecompressionStream);
+const encCanMake = () => !!(window.crypto && crypto.subtle && crypto.getRandomValues && window.CompressionStream);
+const encPass = s => String(s ?? '').normalize('NFC').trim();  // 作るときと受け取るときで同じ正規化をする
+function b64(u){ let s = ''; for(let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }
+function unb64(s){
+  if(typeof s !== 'string' || s.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) return null;
+  try{ const t = atob(s), u = new Uint8Array(t.length); for(let i = 0; i < t.length; i++) u[i] = t.charCodeAt(i); return u; }catch(e){ return null; }
+}
+// ストリームを max バイトまで読む。超えたら読むのをやめて null
+async function readLimited(stream, max){
+  const reader = stream.getReader(), parts = []; let n = 0;
+  for(;;){
+    const {done, value} = await reader.read(); if(done) break;
+    n += value.length; if(n > max){ try{ await reader.cancel(); }catch(e){} return null; }
+    parts.push(value);
+  }
+  const out = new Uint8Array(n); let o = 0; for(const p of parts){ out.set(p, o); o += p.length; }
+  return out;
+}
+async function encKey(pass, salt, iter, use){
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2', hash:'SHA-256', salt, iterations:iter}, base, {name:'AES-GCM', length:256}, false, [use]);
+}
+async function encryptCsv(csv, pass){
+  const plain = new TextEncoder().encode(csv);
+  if(plain.length > ENC_MAX_PLAIN) throw encErr('データが大きすぎて作れません（50MiBまで）。');
+  const gz = await readLimited(new Blob([plain]).stream().pipeThrough(new CompressionStream('gzip')), Infinity);
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv}, await encKey(pass, salt, ENC_ITER, 'encrypt'), gz));
+  const json = JSON.stringify({v:1, kdf:ENC_KDF, iter:ENC_ITER, salt:b64(salt), iv:b64(iv), data:b64(data)});
+  if(json.length > ENC_MAX_DL) throw encErr('暗号化したファイルが大きすぎて受け取れなくなるため、作れません（20MiBまで）。');
+  return json;
+}
+// 形式とサイズを確かめてから鍵を作る（鍵の計算が重いので先に弾く）
+async function decryptEnc(text, pass){
+  const bad = 'ファイルの形式が正しくありません。';
+  let o; try{ o = JSON.parse(text); }catch(e){ throw encErr(bad); }
+  if(!isObj(o) || Array.isArray(o) || own(o, 'v') !== 1 || own(o, 'kdf') !== ENC_KDF) throw encErr(bad);
+  const iter = own(o, 'iter'), salt = unb64(own(o, 'salt')), iv = unb64(own(o, 'iv')), data = unb64(own(o, 'data'));
+  if(!Number.isInteger(iter) || iter < ENC_ITER || iter > ENC_ITER_MAX || !salt || salt.length !== 16 || !iv || iv.length !== 12 || !data || data.length < 16) throw encErr(bad);
+  let gz;
+  try{ gz = await crypto.subtle.decrypt({name:'AES-GCM', iv}, await encKey(pass, salt, iter, 'decrypt'), data); }
+  catch(e){ throw encErr('合言葉が違うか、ファイルが壊れています。'); }
+  let plain;
+  try{ plain = await readLimited(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip')), ENC_MAX_PLAIN); }
+  catch(e){ throw encErr('合言葉が違うか、ファイルが壊れています。'); }
+  if(!plain) throw encErr('展開したデータが大きすぎます（50MiBまで）。');
+  return new TextDecoder('utf-8').decode(plain).replace(/^\uFEFF/, '');
+}
+async function fetchEnc(){
+  const none = 'データが置かれていません。';
+  let res;
+  try{ res = await fetch(ENC_FILE, {cache:'no-cache', mode:'same-origin', credentials:'same-origin'}); }catch(e){ throw encErr(none); }
+  if(!res.ok || !res.body) throw encErr(none);
+  const big = 'ファイルが大きすぎます（20MiBまで）。', len = Number(res.headers.get('Content-Length'));
+  if(len > ENC_MAX_DL){ try{ await res.body.cancel(); }catch(e){} throw encErr(big); }
+  const buf = await readLimited(res.body, ENC_MAX_DL);
+  if(!buf) throw encErr(big);
+  return new TextDecoder('utf-8').decode(buf);
+}
+async function receiveEnc(){
+  if(encBusy) return;
+  const inp = $('#enc-pass'), pass = encPass(inp ? inp.value : '');
+  if(inp) inp.value = '';
+  if(!pass){ importReport = {fatal:'合言葉を入れてください。'}; render(); return; }
+  if(host && host.phase !== 'lobby'){ importReport = {fatal:'大会の進行中はカードデータを入れ替えられません。大会が終わってから受け取ってください。'}; render(); return; }
+  if(!encCanReceive()){ importReport = {fatal:'このブラウザでは受け取れません。新しいブラウザで、https のページを開いてください。'}; render(); return; }
+  encBusy = true; render();
+  let csv = null;
+  try{ csv = await decryptEnc(await fetchEnc(), pass); }
+  catch(e){ importReport = {fatal:e && e.user ? e.message : 'データを受け取れませんでした。'}; }
+  encBusy = false;
+  if(csv === null){ render(); return; }
+  await importCsvText(csv, '合言葉で受け取ったデータ');
+  if(importReport && !importReport.fatal && importReport.ok > 0){ encOpen = false; render(); }  // 取り込めたときだけ受け取り欄を閉じる
+}
+// 読み込んだデータを CSV に戻す（importRows・prepCard に通すと同じカードになる。RFC 4180 のエスケープ。text・flavor の LF は「\n」に戻し、CR は引用符の中に残す）
+const csvCell = v => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+function cardsToCsv(list){
+  const cell = (c, k) => Array.isArray(c[k]) ? c[k].join('/') : k === 'text' || k === 'flavor' ? String(c[k] ?? '').replace(/\n/g, '\\n') : c[k];
+  return [CSV_COLS.join(','), ...list.map(c => CSV_COLS.map(k => csvCell(cell(c, k))).join(','))].join('\r\n') + '\r\n';
+}
+// 合言葉の候補：紛らわしい文字（0 O o 1 I l）を除いた英数字24文字を4文字ごとにハイフンで区切る（偏りが出ないよう棄却法で選ぶ）
+const PASS_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+// 弱い合言葉：異なる文字が10種類未満、または同じ文字が4つ以上続く
+const weakPass = p => new Set(chars(p)).size < 10 || /(.)\1{3}/u.test(p);
+function makePass(n = 24){
+  const lim = 256 - 256 % PASS_CHARS.length, out = [];
+  while(out.length < n){ for(const b of crypto.getRandomValues(new Uint8Array(n * 2))) if(b < lim && out.length < n) out.push(PASS_CHARS[b % PASS_CHARS.length]); }
+  const p = out.join('').match(/.{1,4}/g).join('-');
+  return weakPass(p) ? makePass(n) : p;  // 生成した合言葉は必ず検査を通るようにする
+}
+// 作成欄は描き直すと入力と生成した合言葉が消えるので、render せずにその場で書き換える
+function encMakeShow(text, ng){ const m = $('#enc-make-msg'); if(m) m.innerHTML = `<span class="${ng ? 'ng' : 'ok'}">${esc(text)}</span>`; }
+function genPass(){
+  if(!(window.crypto && crypto.getRandomValues)) return;
+  const p = makePass(), a = $('#enc-new1'), b = $('#enc-new2'), g = $('#enc-gen');
+  if(a) a.value = p; if(b) b.value = p;
+  if(g) g.innerHTML = `作った合言葉：<b style="font-family:monospace;user-select:all">${esc(p)}</b><br>控えてから「cards.enc を作る」を押してください。`;
+}
+async function makeEnc(){
+  if(encMaking) return;
+  const a = $('#enc-new1'), b = $('#enc-new2');
+  if(dataSource !== 'csv') return encMakeShow('いまのデータは読み込んだCSVではないので作れません。', true);
+  const pass = encPass(a ? a.value : '');
+  if(chars(pass).length < ENC_MIN_PASS) return encMakeShow(`合言葉は${ENC_MIN_PASS}文字以上にしてください。`, true);
+  if(weakPass(pass)) return encMakeShow('合言葉が単純すぎます。10種類以上の文字を使い、同じ文字を4つ以上続けないでください（「合言葉を作る」を使うと確実です）。', true);
+  if(pass !== encPass(b ? b.value : '')) return encMakeShow('2回入れた合言葉が一致しません。', true);
+  if(!encCanMake()) return encMakeShow('このブラウザでは作れません。新しいブラウザを使ってください。', true);
+  const btn = () => $('[data-act=enc-make]');
+  encMaking = true; if(btn()){ btn().disabled = true; btn().textContent = '作成中…'; } encMakeShow('作成中…');
+  try{
+    const src = cards;  // 元のCSVではなく、取り込んだカードから作り直したCSVを暗号化する（使わない列や取り込めなかった行は含めない）
+    const url = URL.createObjectURL(new Blob([await encryptCsv(cardsToCsv(src), pass)], {type:'application/json'}));
+    const link = document.createElement('a'); link.href = url; link.download = ENC_FILE; document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    encMakeShow(`${src.length}枚分の cards.enc を作りました。`);
+  }catch(e){ encMakeShow(e && e.user ? e.message : 'cards.enc を作れませんでした。', true); }
+  for(const id of ['#enc-new1', '#enc-new2']) if($(id)) $(id).value = '';  // 作り終えたら（失敗しても）合言葉を画面に残さない
+  if($('#enc-gen')) $('#enc-gen').textContent = '';
+  encMaking = false; if(btn()){ btn().disabled = false; btn().textContent = 'cards.enc を作る'; }
 }
 
 /* ===== クイズ ===== */
@@ -840,13 +972,15 @@ function closeDetail(){ $('#sheet').hidden = true; }
 const TEMPLATE = 'id,name,reading,type,civ,cost,power,text,rarity,set,flavor,twin_id,aliases,race\nX-001,炎の剣士,ほのおのけんし,クリーチャー,火,5,6000,"■スピードアタッカー\\n■W・ブレイカー",VR,第1弾,炎は消えない。,,,ヒューマノイド';
 function dataHTML(){
   const acc = stats.total ? Math.round(stats.correct / stats.total * 100) : 0;
-  const rep = importReport;
+  const rep = importReport, csvOk = dataSource === 'csv', off = csvOk ? '' : 'disabled';
   return `
   <h2>データと設定</h2><p class="lead">カードデータはこの端末のブラウザにだけ保存されます。</p>
   <section class="block panel">
     <h3>カードデータ</h3>
     <p>いまは<b>${cards.length}枚</b>（${own(SOURCE_LABEL, dataSource) || SOURCE_LABEL.sample}）です。</p>
-    <div class="row"><label class="btn primary" style="cursor:pointer">CSVを読み込む<input type="file" id="csvfile" accept=".csv,.tsv,.txt,text/csv" class="visually-hidden"></label>${dataSource === 'csv' ? '<button class="btn" data-act="reset-data">読み込んだCSVを消す</button>' : ''}</div>
+    <div class="row"><label class="btn primary" style="cursor:pointer">CSVを読み込む<input type="file" id="csvfile" accept=".csv,.tsv,.txt,text/csv" class="visually-hidden"></label><button class="btn" data-act="enc-open">合言葉でデータを受け取る</button>${dataSource === 'csv' ? '<button class="btn" data-act="reset-data">読み込んだCSVを消す</button>' : ''}</div>
+    ${encOpen || encBusy ? `<div class="row" style="margin-top:12px;flex-wrap:nowrap"><input type="password" id="enc-pass" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="合言葉" aria-label="合言葉" ${encBusy ? 'disabled' : ''}><button class="btn primary" data-act="enc-get" style="flex:none" ${encBusy ? 'disabled' : ''}>${encBusy ? '受け取り中…' : '受け取る'}</button></div>
+    <p class="note">このページと同じ場所に置かれた暗号化ファイル（${esc(ENC_FILE)}）を、合言葉で開いて読み込みます。合言葉は保存しません。</p>` : ''}
     ${rep ? (rep.fatal ? `<p class="ng" style="margin-top:12px">${esc(rep.fatal)}</p>` : `
       <p style="margin-top:12px">「${esc(rep.file)}」から<span class="ok">${rep.ok}枚</span>を取り込みました。${rep.errs.length ? `<span class="ng">${rep.errs.length}行</span>は取り込めませんでした。` : ''}${rep.ok ? '' : 'いまのデータはそのままです。'}</p>
       ${rep.note ? `<p class="note">${esc(rep.note)}</p>` : ''}
@@ -868,6 +1002,16 @@ function dataHTML(){
     <h3>成績</h3>
     <p>これまで${stats.total}問、正答率${acc}%です。</p>
     <button class="btn" data-act="reset-stats">成績をリセット</button>
+  </section>
+  <section class="block panel">
+    <details id="encmake" ${encMakeOpen ? 'open' : ''}><summary style="cursor:pointer;font-weight:700">管理者向け：暗号化ファイルを作る</summary><div style="margin-top:12px">
+      <p style="font-size:14px">いま読み込んでいるカードデータを合言葉で暗号化して、${esc(ENC_FILE)} を作ります。${esc(ENC_FILE)} を index.html と同じ場所（公開リポジトリ）に置きます。合言葉は公開しないでください。合言葉を変えたいときは作り直して置き換えます（古いファイルは履歴に残ります）。ブラウザに合言葉を保存しないでください。</p>
+      ${csvOk ? '' : '<p class="note">いまはサンプルデータなので作れません。CSVを読み込むか、合言葉でデータを受け取ると作れます。</p>'}
+      <div class="grid2" style="margin-top:12px"><label class="field">合言葉（${ENC_MIN_PASS}文字以上）<input type="password" id="enc-new1" autocomplete="new-password" autocapitalize="off" spellcheck="false" ${off}></label><label class="field">合言葉（確認）<input type="password" id="enc-new2" autocomplete="new-password" autocapitalize="off" spellcheck="false" ${off}></label></div>
+      <p class="note" id="enc-gen"></p>
+      <div class="row" style="margin-top:12px"><button class="btn" data-act="enc-gen" ${off}>合言葉を作る</button><button class="btn primary" data-act="enc-make" ${off || (encMaking ? 'disabled' : '')}>${encMaking ? '作成中…' : 'cards.enc を作る'}</button></div>
+      <p class="note" id="enc-make-msg"></p>
+    </div></details>
   </section>`;
 }
 
@@ -2099,6 +2243,10 @@ document.addEventListener('click', e => {
     case 'reset-data':
       if(host && host.phase !== 'lobby'){ importReport = {fatal:'大会の進行中はカードデータを入れ替えられません。大会が終わってから元に戻してください。'}; render(); break; }
       (async () => { await store.del('cards'); cards = SAMPLE.map(prepCard); dataSource = 'sample'; searchRange = null; session = null; quizView = 'setup'; importReport = null; rebuild(); if(host){ host.share = false; hostSync(); } render(); })(); break;
+    case 'enc-open': encOpen = !encOpen; render(); if(encOpen && $('#enc-pass')) $('#enc-pass').focus(); break;
+    case 'enc-get': receiveEnc(); break;
+    case 'enc-gen': genPass(); break;
+    case 'enc-make': makeEnc(); break;
     case 'copy-tpl': (async () => { try{ await navigator.clipboard.writeText(TEMPLATE); t.textContent = 'コピーしました'; }catch(err){ t.textContent = 'コピーできませんでした。上の枠から選択してください'; } })(); break;
     case 'goto-quiz': tab = 'quiz'; quizView = 'setup'; render(); window.scrollTo(0, 0); break;
     case 'pcfg': { const k = t.dataset.k, val = k === 'mode' || k === 'game' ? v : Number(v); if(k === 'game' && !own(GAMES, val)) break; partyCfg[k] = val; saveJSON('dmpq-party', partyCfg); if(host && host.phase === 'lobby') host.cfg[k] = val; render(); if(host && $('details.panel')) $('details.panel').open = true; } break;
@@ -2147,14 +2295,16 @@ document.addEventListener('change', e => {
     saveJSON('dmpq-settings', settings); cards.forEach(buildKeys);
   }
 });
-// 収録弾の一覧の開閉を覚えておく（toggle は伝わらないので capture で受ける）
-document.addEventListener('toggle', e => { if(e.target && e.target.id === 'setpick') setPickOpen = e.target.open; if(e.target && e.target.id === 'kickpick') kickPickOpen = e.target.open; }, true);
+// 収録弾の一覧・除外・暗号化ファイル作成の開閉を覚えておく（toggle は伝わらないので capture で受ける）
+document.addEventListener('toggle', e => { if(e.target && e.target.id === 'setpick') setPickOpen = e.target.open; if(e.target && e.target.id === 'kickpick') kickPickOpen = e.target.open; if(e.target && e.target.id === 'encmake') encMakeOpen = e.target.open; }, true);
 document.addEventListener('keydown', e => {
   if(e.isComposing || e.keyCode === 229) return;
   if(e.key === 'Escape' && !$('#sheet').hidden){ closeDetail(); return; }
   if(e.key !== 'Enter') return;
   if(e.target.id === 'answer'){ e.preventDefault(); submitAnswer(e.target.value); window.scrollTo(0, 0); return; }
   if(e.target.id === 'p-answer'){ e.preventDefault(); playerSubmit(e.target.value); return; }
+  if(e.target.id === 'enc-pass'){ e.preventDefault(); receiveEnc(); return; }
+  if(e.target.id === 'enc-new1' || e.target.id === 'enc-new2'){ e.preventDefault(); makeEnc(); return; }
   if(e.target.id === 'pr-answer'){ e.preventDefault(); practiceAnswer(e.target.value); return; }
   if(e.target.id === 'j-code' || e.target.id === 'j-name'){ e.preventDefault(); joinRoom($('#j-code').value, $('#j-name').value); return; }
 });
